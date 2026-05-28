@@ -1,0 +1,21 @@
+[project]
+name = "github-secrets"
+version = "0.1.0"
+description = ""
+authors = [
+    {name = "LordCode",email = "9999269010dddd@gmail.com"}
+]
+requires-python = ">=3.11"
+dependencies = [
+]
+
+[project.scripts]
+github-secrets = "github_secrets.cli:main"
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry.scripts]
+github-secrets = "github_secrets.cli:main"
