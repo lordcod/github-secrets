@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from .import_secrets import main as import_main
 from .import_secrets import configure_parser as configure_import_parser
@@ -34,9 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(raw_argv)
     command = args.command
-    command_argv = argv[1:] if argv is not None else None
+    command_argv = raw_argv[1:]
 
     if command == "import":
         return import_main(command_argv)

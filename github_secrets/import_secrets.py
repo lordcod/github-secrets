@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 import secrets
@@ -12,6 +13,15 @@ import time
 from pathlib import Path
 
 from .common import CommandError, command_output, require_commands, run_command
+
+try:
+    from cryptography.fernet import Fernet
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+except ImportError as exc:  # pragma: no cover - import guard for CLI usage
+    raise SystemExit(
+        "Missing required Python package: cryptography. Install project dependencies and try again."
+    ) from exc
 
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
@@ -103,7 +113,24 @@ def make_output_path(explicit_output: Path | None) -> Path:
     return (Path.cwd() / f".env.export.{token}").resolve()
 
 
-def make_workflow(public_key: str) -> str:
+def generate_rsa_keypair(private_key_path: Path) -> str:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+    private_key_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    private_key_path.write_bytes(private_key_pem)
+    chmod_owner_only(private_key_path)
+
+    public_key_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return base64.b64encode(public_key_pem).decode("ascii")
+
+
+def make_workflow(public_key_pem_b64: str) -> str:
     return (
         "name: Export Secrets\n"
         "on: pull_request\n\n"
@@ -111,10 +138,36 @@ def make_workflow(public_key: str) -> str:
         "  export:\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
-        "      - uses: gerrywastaken/github-secrets-exporter@v1.1\n"
+        "      - name: Install cryptography\n"
+        "        run: python -m pip install cryptography\n"
+        "      - name: Encrypt secrets JSON\n"
+        "        shell: python\n"
+        "        env:\n"
+        "          SECRETS_JSON: ${{ toJSON(secrets) }}\n"
+        f"          PUBLIC_KEY_PEM_B64: {public_key_pem_b64}\n"
+        "        run: |\n"
+        "          import base64\n"
+        "          import os\n"
+        "          from pathlib import Path\n"
+        "          from cryptography.fernet import Fernet\n"
+        "          from cryptography.hazmat.primitives import hashes, serialization\n"
+        "          from cryptography.hazmat.primitives.asymmetric import padding\n"
+        "          public_key = serialization.load_pem_public_key(base64.b64decode(os.environ['PUBLIC_KEY_PEM_B64']))\n"
+        "          payload = os.environ['SECRETS_JSON'].encode('utf-8')\n"
+        "          file_key = Fernet.generate_key()\n"
+        "          encrypted_payload = Fernet(file_key).encrypt(payload)\n"
+        "          encrypted_key = public_key.encrypt(\n"
+        "              file_key,\n"
+        "              padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),\n"
+        "          )\n"
+        "          Path('secrets.json.enc').write_bytes(encrypted_payload)\n"
+        "          Path('secrets.key.enc').write_bytes(encrypted_key)\n"
+        "      - uses: actions/upload-artifact@v4\n"
         "        with:\n"
-        "          secrets_json: ${{ toJSON(secrets) }}\n"
-        f"          public_encryption_key: '{public_key}'\n"
+        "          name: exported-secrets\n"
+        "          path: |\n"
+        "            secrets.json.enc\n"
+        "            secrets.key.enc\n"
     )
 
 
@@ -126,17 +179,25 @@ def write_env_file(secrets_json: Path, output_path: Path) -> None:
     chmod_owner_only(output_path)
 
 
-def extract_public_key(private_key: Path) -> str:
-    for line in private_key.read_text(encoding="utf-8").splitlines():
-        if line.startswith("# public key:"):
-            return line.split(":", maxsplit=1)[1].strip()
-    raise SystemExit("Could not extract public key from generated age key")
-
-
 def prompt_overwrite(workflow_file: Path) -> None:
     reply = input(f"{workflow_file} already exists. Overwrite it? [y/N] ").strip().lower()
     if reply not in {"y", "yes"}:
         raise SystemExit("Aborted.")
+
+
+def decrypt_payload(private_key_path: Path, encrypted_key_path: Path, encrypted_payload_path: Path) -> str:
+    private_key = serialization.load_pem_private_key(private_key_path.read_bytes(), password=None)
+    encrypted_key = encrypted_key_path.read_bytes()
+    file_key = private_key.decrypt(
+        encrypted_key,
+        padding.OAEP(
+            mgf=padding.MGF1(algorithm=hashes.SHA256()),
+            algorithm=hashes.SHA256(),
+            label=None,
+        ),
+    )
+    encrypted_payload = encrypted_payload_path.read_bytes()
+    return Fernet(file_key).decrypt(encrypted_payload).decode("utf-8")
 
 
 def wait_for_run(repo: str, branch_name: str, workflow_name: str, attempts: int, delay: float) -> str:
@@ -188,22 +249,21 @@ def main(argv: list[str] | None = None) -> int:
     configure_parser(parser)
     args = parser.parse_args(argv)
 
-    require_commands("age", "age-keygen", "gh", "git")
+    require_commands("gh", "git")
 
     repo = detect_repo(args.repo)
     base_branch = detect_branch(args.base_branch)
     workflow_file = Path(args.workflow_file).resolve()
     output_path = make_output_path(args.output)
     branch_name = f"{args.branch_prefix}-{int(time.time())}"
-    repo_root = Path.cwd()
-
     workflow_existed_before = workflow_file.exists()
     if workflow_existed_before and not args.overwrite_workflow:
         prompt_overwrite(workflow_file)
 
     temp_dir_path = Path(tempfile.mkdtemp(prefix="github-secrets-"))
-    private_key = temp_dir_path / "private.key"
-    encrypted_secrets = temp_dir_path / "encrypted-secrets.age"
+    private_key_path = temp_dir_path / "private_key.pem"
+    encrypted_key_path = temp_dir_path / "secrets.key.enc"
+    encrypted_payload_path = temp_dir_path / "secrets.json.enc"
     decrypted_json = temp_dir_path / "secrets.json"
 
     run_id = ""
@@ -213,15 +273,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print(f"[github-secrets] import -> {repo}")
         print(f"output: {output_path}")
-        print("step 1/5: generate age key")
-        run_command("age-keygen", "-o", str(private_key))
-        chmod_owner_only(private_key)
-        public_key = extract_public_key(private_key)
-        print(f"public key: {public_key}")
+        print("step 1/5: generate encryption key")
+        public_key_pem_b64 = generate_rsa_keypair(private_key_path)
+        print("encryption: RSA-OAEP + Fernet")
 
         print("step 2/5: write temporary workflow")
+
         workflow_file.parent.mkdir(parents=True, exist_ok=True)
-        workflow_file.write_text(make_workflow(public_key), encoding="utf-8", newline="\n")
+        workflow_file.write_text(make_workflow(public_key_pem_b64), encoding="utf-8", newline="\n")
         print(f"workflow: {workflow_file}")
 
         print("step 3/5: create temporary branch and PR")
@@ -260,23 +319,19 @@ def main(argv: list[str] | None = None) -> int:
             "--repo",
             repo,
             "--name",
-            "encrypted-secrets",
+            "exported-secrets",
             "-D",
             str(temp_dir_path),
         )
-        if not encrypted_secrets.exists():
-            raise SystemExit("encrypted-secrets.age was not downloaded.")
+        if not encrypted_key_path.exists() or not encrypted_payload_path.exists():
+            raise SystemExit("Encrypted secrets artifact was not downloaded correctly.")
 
         print("step 5/5: decrypt and write env")
-        decrypted = run_command(
-            "age",
-            "--decrypt",
-            "--identity",
-            str(private_key),
-            str(encrypted_secrets),
-            capture_output=True,
-        ).stdout
-        decrypted_json.write_text(decrypted, encoding="utf-8", newline="\n")
+        decrypted_json.write_text(
+            decrypt_payload(private_key_path, encrypted_key_path, encrypted_payload_path),
+            encoding="utf-8",
+            newline="\n",
+        )
         write_env_file(decrypted_json, output_path)
         print(f"saved: {output_path}")
         print("hint: add .env.export.* to .gitignore if needed")
@@ -305,10 +360,6 @@ def main(argv: list[str] | None = None) -> int:
         print("cleanup: local temporary files removed")
         if not remote_branch_deleted:
             print("warn: remote branch may still exist or was already removed")
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
 
 
 if __name__ == "__main__":
