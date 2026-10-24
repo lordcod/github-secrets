@@ -1,8 +1,47 @@
 from __future__ import annotations
 
+import argparse
+import re
 import shutil
 import subprocess
 from pathlib import Path
+
+DEFAULT_ENV_FILE = Path(".env")
+DEFAULT_ENV_FILES = (DEFAULT_ENV_FILE, Path(".env.local"))
+
+
+def configure_common_parser(parser: argparse.ArgumentParser, *, upload: bool) -> None:
+    parser.add_argument(
+        "--repo",
+        help="GitHub repository in owner/name format. Defaults to the current gh repo or origin URL.",
+    )
+    if upload:
+        parser.add_argument(
+            "-f", "--file", dest="env_files", type=Path, nargs=1, action="extend",
+            metavar="PATH", help="File to read. Repeat for multiple files. Defaults to .env and .env.local.",
+        )
+        parser.add_argument(
+            "--files", dest="env_files", type=Path, nargs="+", action="extend",
+            metavar="PATH", help="Files to read in order; later files override earlier values.",
+        )
+    else:
+        parser.add_argument(
+            "-f", "--file", "--output", dest="file", type=Path, default=DEFAULT_ENV_FILE,
+            metavar="PATH", help="File to write. Defaults to .env. --output is a compatibility alias.",
+        )
+
+
+def detect_repo(explicit_repo: str | None) -> str:
+    if explicit_repo:
+        return explicit_repo
+    try:
+        return command_output("gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner")
+    except CommandError:
+        remote = command_output("git", "config", "--get", "remote.origin.url")
+        match = re.search(r"github\.com[:/](.+?)(?:\.git)?$", remote)
+        if not match:
+            raise SystemExit("Could not detect GitHub repository. Pass --repo owner/name.")
+        return match.group(1)
 
 
 class CommandError(RuntimeError):

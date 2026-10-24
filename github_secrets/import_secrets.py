@@ -4,7 +4,6 @@ import argparse
 import base64
 import json
 import re
-import secrets
 import shutil
 import stat
 import sys
@@ -12,7 +11,17 @@ import tempfile
 import time
 from pathlib import Path
 
-from .common import CommandError, command_output, require_commands, run_command
+from .common import (
+    DEFAULT_ENV_FILE,
+    CommandError,
+    command_output,
+    configure_common_parser,
+    detect_repo,
+    require_commands,
+    run_command,
+)
+
+WORKFLOW_NAME = "Export Secrets"
 
 try:
     from cryptography.fernet import Fernet
@@ -25,10 +34,7 @@ except ImportError as exc:  # pragma: no cover - import guard for CLI usage
 
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--repo",
-        help="GitHub repository in owner/name format. Defaults to the current gh repo.",
-    )
+    configure_common_parser(parser, upload=False)
     parser.add_argument(
         "--base-branch",
         help="Base branch for the temporary pull request. Defaults to the current git branch.",
@@ -39,9 +45,9 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
         help="Path to the temporary workflow file.",
     )
     parser.add_argument(
-        "--output",
-        type=Path,
-        help="Output .env file path. Defaults to .env.export.<random> in the current directory.",
+        "--overwrite-file",
+        action="store_true",
+        help="Replace an existing destination file without prompting.",
     )
     parser.add_argument(
         "--branch-prefix",
@@ -94,12 +100,6 @@ def chmod_owner_only(path: Path) -> None:
     path.chmod(stat.S_IRUSR | stat.S_IWUSR)
 
 
-def detect_repo(explicit_repo: str | None) -> str:
-    if explicit_repo:
-        return explicit_repo
-    return command_output("gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner")
-
-
 def detect_branch(explicit_branch: str | None) -> str:
     if explicit_branch:
         return explicit_branch
@@ -107,10 +107,7 @@ def detect_branch(explicit_branch: str | None) -> str:
 
 
 def make_output_path(explicit_output: Path | None) -> Path:
-    if explicit_output:
-        return explicit_output.resolve()
-    token = secrets.token_hex(8)
-    return (Path.cwd() / f".env.export.{token}").resolve()
+    return (explicit_output if explicit_output is not None else DEFAULT_ENV_FILE).resolve()
 
 
 def generate_rsa_keypair(private_key_path: Path) -> str:
@@ -132,7 +129,7 @@ def generate_rsa_keypair(private_key_path: Path) -> str:
 
 def make_workflow(public_key_pem_b64: str) -> str:
     return (
-        "name: Export Secrets\n"
+        f"name: {WORKFLOW_NAME}\n"
         "on: pull_request\n\n"
         "jobs:\n"
         "  export:\n"
@@ -202,7 +199,7 @@ def decrypt_payload(private_key_path: Path, encrypted_key_path: Path, encrypted_
 
 def wait_for_run(repo: str, branch_name: str, workflow_name: str, attempts: int, delay: float) -> str:
     for attempt in range(1, attempts + 1):
-        run_id = command_output(
+        runs_json = command_output(
             "gh",
             "run",
             "list",
@@ -210,19 +207,26 @@ def wait_for_run(repo: str, branch_name: str, workflow_name: str, attempts: int,
             repo,
             "--branch",
             branch_name,
-            f"--workflow={workflow_name}",
+            "--event",
+            "pull_request",
             "--limit",
-            "1",
+            "100",
             "--json",
-            "databaseId",
-            "--jq",
-            ".[0].databaseId",
+            "databaseId,workflowName",
         )
-        if run_id and run_id != "null":
-            print(f"Workflow run detected: {run_id}")
-            return run_id
+        # A temporary workflow does not exist on the default branch, so
+        # --workflow cannot resolve it. Filter the branch's runs locally.
+        for run in json.loads(runs_json):
+            if run.get("workflowName") == workflow_name:
+                run_id = str(run["databaseId"])
+                print(f"Workflow run detected: {run_id}")
+                return run_id
         if attempt == attempts:
-            raise SystemExit("Workflow run not found.")
+            raise SystemExit(
+                f"Workflow {workflow_name!r} was not found on branch {branch_name!r} "
+                f"after {attempts} attempts. Check the PR's Actions runs and repository Actions settings; "
+                "increase --poll-attempts or --poll-delay if startup is slow."
+            )
         print(f"Waiting for workflow run... ({attempt}/{attempts})")
         time.sleep(delay)
     raise AssertionError("unreachable")
@@ -244,17 +248,23 @@ def cleanup_workflow_file(workflow_file: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="github-secrets import",
-        description="Export GitHub Actions secrets into a local .env file through a temporary PR workflow.",
+        description="Import GitHub Actions secrets into a local .env file through a temporary PR workflow.",
     )
     configure_parser(parser)
     args = parser.parse_args(argv)
+    if args.poll_attempts < 1:
+        parser.error("--poll-attempts must be at least 1.")
+    if args.poll_delay < 0:
+        parser.error("--poll-delay must not be negative.")
 
     require_commands("gh", "git")
 
     repo = detect_repo(args.repo)
     base_branch = detect_branch(args.base_branch)
     workflow_file = Path(args.workflow_file).resolve()
-    output_path = make_output_path(args.output)
+    output_path = make_output_path(args.file)
+    if output_path.exists() and not args.overwrite_file:
+        prompt_overwrite(output_path)
     branch_name = f"{args.branch_prefix}-{int(time.time())}"
     workflow_existed_before = workflow_file.exists()
     if workflow_existed_before and not args.overwrite_workflow:
@@ -271,8 +281,8 @@ def main(argv: list[str] | None = None) -> int:
     remote_branch_deleted = False
 
     try:
-        print(f"[github-secrets] import -> {repo}")
-        print(f"output: {output_path}")
+        print(f"[github-secrets] import <- {repo}")
+        print(f"file: {output_path}")
         print("step 1/5: generate encryption key")
         public_key_pem_b64 = generate_rsa_keypair(private_key_path)
         print("encryption: RSA-OAEP + Fernet")
@@ -306,10 +316,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"pr: {pr_url}")
 
         print("step 4/5: wait for workflow and download artifact")
-        run_id = wait_for_run(repo, branch_name, workflow_file.name, args.poll_attempts, args.poll_delay)
-        watch = run_command("gh", "run", "watch", run_id, "--repo", repo, check=False)
+        run_id = wait_for_run(repo, branch_name, WORKFLOW_NAME, args.poll_attempts, args.poll_delay)
+        watch = run_command("gh", "run", "watch", run_id, "--repo", repo, "--exit-status", check=False)
         if watch.returncode != 0:
-            print("warn: workflow watch returned non-zero; continuing")
+            run_command("gh", "run", "view", run_id, "--repo", repo, "--log-failed", check=False)
+            raise SystemExit(
+                f"Workflow run {run_id} failed or could not be watched. "
+                "Secrets were not imported. See the workflow output above."
+            )
 
         run_command(
             "gh",
@@ -334,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         write_env_file(decrypted_json, output_path)
         print(f"saved: {output_path}")
-        print("hint: add .env.export.* to .gitignore if needed")
+        print(f"hint: add {output_path.name} to .gitignore if needed")
 
         if args.pause_before_cleanup:
             input("Press Enter to start cleanup...")

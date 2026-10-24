@@ -5,22 +5,25 @@ import re
 import sys
 from pathlib import Path
 
-from .common import CommandError, command_output, require_commands, run_command
+from .common import (
+    DEFAULT_ENV_FILES,
+    CommandError,
+    configure_common_parser,
+    detect_repo,
+    require_commands,
+    run_command,
+)
 
 VALID_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
+    configure_common_parser(parser, upload=True)
     parser.add_argument(
         "files",
         nargs="*",
         type=Path,
-        default=[Path(".env"), Path(".env.local")],
-        help="Files to read. Defaults to .env and .env.local.",
-    )
-    parser.add_argument(
-        "--repo",
-        help="GitHub repository in owner/name format. Defaults to the current gh repo or origin URL.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--dry-run",
@@ -46,19 +49,6 @@ def strip_outer_quotes(value: str) -> str:
 
 def decode_escapes(value: str) -> str:
     return bytes(value, "utf-8").decode("unicode_escape")
-
-
-def detect_repo(explicit_repo: str | None) -> str:
-    if explicit_repo:
-        return explicit_repo
-    try:
-        return command_output("gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner")
-    except CommandError:
-        remote = command_output("git", "config", "--get", "remote.origin.url")
-        match = re.search(r"github\.com[:/](.+?)(?:\.git)?$", remote)
-        if not match:
-            raise SystemExit("Could not detect GitHub repository. Pass --repo owner/name.")
-        return match.group(1)
 
 
 def ensure_auth() -> None:
@@ -111,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     configure_parser(parser)
     args = parser.parse_args(argv)
+    if args.files and args.env_files:
+        parser.error("Use --file/--files or positional files, not both.")
+    file_paths = args.env_files or args.files or DEFAULT_ENV_FILES
 
     require_commands("gh", "git")
     repo = detect_repo(args.repo)
@@ -119,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[github-secrets] upload -> {repo}")
 
     try:
-        for file_path in args.files:
+        for file_path in file_paths:
             if not file_path.exists():
                 print(f"skip: file not found: {file_path}")
                 continue

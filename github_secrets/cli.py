@@ -12,14 +12,14 @@ from .upload_secrets import configure_parser as configure_upload_parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="github-secrets",
-        description="Manage GitHub Actions secrets from .env files and temporary export workflows.",
+        description="Transfer secrets between local .env files and GitHub Actions: import from GitHub, upload to GitHub.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     import_parser = subparsers.add_parser(
         "import",
-        help="Export repository secrets into a local .env file.",
-        description="Export repository secrets into a local .env file through a temporary PR workflow.",
+        help="Import GitHub Actions secrets into a local .env file.",
+        description="Import GitHub Actions secrets into a local .env file through a temporary PR workflow.",
     )
     configure_import_parser(import_parser)
 
